@@ -1,0 +1,1597 @@
+name: Build Noor-Trilingual-Text-To-Speech APK
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v4
+
+      - name: Setup JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Setup Gradle 8.9
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+
+      - name: Ensure Android SDK 35
+        run: |
+          yes | "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" "platforms;android-35" "build-tools;35.0.0" >/dev/null
+
+      - name: Download models from GitHub Release
+        run: |
+          mkdir -p app/src/main/assets/models
+          curl -fL "https://github.com/${{ github.repository }}/releases/download/v1-models/nabanita_v2_bundle.zip" -o bundle.zip
+          unzip -o bundle.zip -d app/src/main/assets/models
+          rm -f bundle.zip
+          ls -lh app/src/main/assets/models
+
+      - name: Generate Android Icons and Background from logo.jpg
+        run: |
+          python3 -c "import PIL" >/dev/null 2>&1 || python3 -m pip install -q --break-system-packages pillow
+          python3 - <<'PY'
+          import os, glob
+          from PIL import Image, ImageDraw, ImageOps
+
+          candidates = ["logo.jpg", "logo.JPG", "logo.jpeg", "logo.JPEG", "logo.png", "logo.PNG", "logo.webp"]
+          found = next((p for p in candidates if os.path.exists(p)), None)
+          if not found:
+              matches = glob.glob("logo.*") + glob.glob("Logo.*")
+              found = matches[0] if matches else None
+
+          if found:
+              print("Using logo file:", found)
+              src = Image.open(found).convert("RGBA")
+          else:
+              print("WARNING: logo.jpg not found, generating fallback artwork")
+              src = Image.new("RGBA", (1024, 1024), (15, 23, 42, 255))
+              d = ImageDraw.Draw(src)
+              d.ellipse((160, 160, 864, 864), fill=(56, 189, 248, 255))
+
+          edge_px = src.resize((32, 32)).convert("RGB")
+          r = sum(edge_px.getpixel((x, 0))[0] + edge_px.getpixel((x, 31))[0] for x in range(32)) // 64
+          g = sum(edge_px.getpixel((x, 0))[1] + edge_px.getpixel((x, 31))[1] for x in range(32)) // 64
+          b = sum(edge_px.getpixel((x, 0))[2] + edge_px.getpixel((x, 31))[2] for x in range(32)) // 64
+          bg_hex = f"#{r:02X}{g:02X}{b:02X}"
+
+          os.makedirs("app/src/main/res/drawable-nodpi", exist_ok=True)
+          bg_img = src.convert("RGB")
+          bg_img.thumbnail((1080, 1920), Image.Resampling.LANCZOS)
+          bg_img.save("app/src/main/res/drawable-nodpi/app_bg.jpg", "JPEG", quality=88, optimize=True)
+
+          sq_base = ImageOps.fit(src, (512, 512), method=Image.Resampling.LANCZOS)
+          densities = [("mdpi", 48), ("hdpi", 72), ("xhdpi", 96), ("xxhdpi", 144), ("xxxhdpi", 192)]
+          for name, sz in densities:
+              out_dir = f"app/src/main/res/mipmap-{name}"
+              os.makedirs(out_dir, exist_ok=True)
+              sq = sq_base.resize((sz, sz), Image.Resampling.LANCZOS)
+              sq.save(f"{out_dir}/ic_launcher.png", "PNG")
+              mask = Image.new("L", (sz * 4, sz * 4), 0)
+              ImageDraw.Draw(mask).ellipse((0, 0, sz * 4 - 1, sz * 4 - 1), fill=255)
+              mask = mask.resize((sz, sz), Image.Resampling.LANCZOS)
+              rnd = Image.new("RGBA", (sz, sz), (0, 0, 0, 0))
+              rnd.paste(sq, (0, 0), mask)
+              rnd.save(f"{out_dir}/ic_launcher_round.png", "PNG")
+
+          fg = Image.new("RGBA", (432, 432), (0, 0, 0, 0))
+          inner = ImageOps.fit(src, (288, 288), method=Image.Resampling.LANCZOS)
+          fg.paste(inner, (72, 72), inner)
+          fg.save("app/src/main/res/drawable-nodpi/ic_launcher_foreground.png", "PNG")
+
+          os.makedirs("app/src/main/res/mipmap-anydpi-v26", exist_ok=True)
+          for fname in ["ic_launcher.xml", "ic_launcher_round.xml"]:
+              with open(f"app/src/main/res/mipmap-anydpi-v26/{fname}", "w", encoding="utf-8") as f:
+                  f.write(
+                      '<adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">\n'
+                      '    <background android:drawable="@color/ic_launcher_bg" />\n'
+                      '    <foreground android:drawable="@drawable/ic_launcher_foreground" />\n'
+                      '</adaptive-icon>\n'
+                  )
+
+          os.makedirs("app/src/main/res/values", exist_ok=True)
+          with open("app/src/main/res/values/colors.xml", "w", encoding="utf-8") as f:
+              f.write(f'<resources>\n    <color name="ic_launcher_bg">{bg_hex}</color>\n</resources>\n')
+          print("Generated icons & app_bg.jpg | adaptive bg:", bg_hex)
+          PY
+
+      - name: Generate Android project files
+        run: |
+          mkdir -p app/src/main/java/com/offline/noortts app/src/main/res/xml app/src/main/res/values
+
+          cat <<'EOF' > settings.gradle.kts
+          pluginManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+                  gradlePluginPortal()
+              }
+          }
+          dependencyResolutionManagement {
+              repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+              repositories {
+                  google()
+                  mavenCentral()
+              }
+          }
+          rootProject.name = "NoorTrilingualTTS"
+          include(":app")
+          EOF
+
+          cat <<'EOF' > build.gradle.kts
+          plugins {
+              id("com.android.application") version "8.6.1" apply false
+              id("org.jetbrains.kotlin.android") version "2.0.21" apply false
+          }
+          EOF
+
+          cat <<'EOF' > gradle.properties
+          org.gradle.jvmargs=-Xmx4g -Dfile.encoding=UTF-8
+          android.useAndroidX=true
+          kotlin.code.style=official
+          android.nonTransitiveRClass=true
+          EOF
+
+          cat <<'EOF' > app/build.gradle.kts
+          plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+          }
+
+          android {
+              namespace = "com.offline.noortts"
+              compileSdk = 35
+
+              defaultConfig {
+                  applicationId = "com.offline.noortts"
+                  minSdk = 24
+                  targetSdk = 35
+                  versionCode = 1
+                  versionName = "1.0.0"
+                  ndk {
+                      abiFilters += listOf("arm64-v8a", "armeabi-v7a")
+                  }
+              }
+
+              androidResources {
+                  noCompress += listOf("onnx", "tsv", "json")
+              }
+
+              buildTypes {
+                  release {
+                      isMinifyEnabled = false
+                  }
+              }
+
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+
+              kotlinOptions {
+                  jvmTarget = "17"
+              }
+          }
+
+          dependencies {
+              implementation("androidx.core:core-ktx:1.13.1")
+              implementation("androidx.appcompat:appcompat:1.7.0")
+              implementation("com.microsoft.onnxruntime:onnxruntime-android:1.24.3")
+              implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.1")
+          }
+          EOF
+
+          cat <<'EOF' > app/src/main/res/values/strings.xml
+          <resources>
+              <string name="app_name">Noor-Trilingual-Text-To-Speech</string>
+          </resources>
+          EOF
+
+          cat <<'EOF' > app/src/main/res/xml/tts_engine.xml
+          <tts-engine xmlns:android="http://schemas.android.com/apk/res/android"
+              android:settingsActivity="com.offline.noortts.MainActivity" />
+          EOF
+
+          cat <<'EOF' > app/src/main/AndroidManifest.xml
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <application
+                  android:allowBackup="true"
+                  android:icon="@mipmap/ic_launcher"
+                  android:roundIcon="@mipmap/ic_launcher_round"
+                  android:label="@string/app_name"
+                  android:supportsRtl="true"
+                  android:theme="@style/Theme.AppCompat.NoActionBar">
+
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+
+                  <activity
+                      android:name=".CheckVoiceDataActivity"
+                      android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.speech.tts.engine.CHECK_TTS_DATA" />
+                          <category android:name="android.intent.category.DEFAULT" />
+                      </intent-filter>
+                  </activity>
+
+                  <activity
+                      android:name=".GetSampleTextActivity"
+                      android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.speech.tts.engine.GET_SAMPLE_TEXT" />
+                          <category android:name="android.intent.category.DEFAULT" />
+                      </intent-filter>
+                  </activity>
+
+                  <service
+                      android:name=".TtsEngineService"
+                      android:exported="true"
+                      android:label="@string/app_name">
+                      <intent-filter>
+                          <action android:name="android.intent.action.TTS_SERVICE" />
+                          <category android:name="android.intent.category.DEFAULT" />
+                      </intent-filter>
+                      <meta-data
+                          android:name="android.speech.tts"
+                          android:resource="@xml/tts_engine" />
+                  </service>
+              </application>
+          </manifest>
+          EOF
+
+          cat <<'EOF' > app/src/main/java/com/offline/noortts/Prefs.kt
+          package com.offline.noortts
+
+          import android.content.Context
+
+          object Prefs {
+              private const val NAME = "noor_tts_prefs"
+              private const val KEY_ACCENT = "en_accent"
+              private const val KEY_VOICE = "voice"
+              private const val KEY_SPEED = "speed"
+              private const val KEY_NOISE = "noise_scale"
+              private const val KEY_NOISE_W = "noise_w"
+              private const val KEY_ICHKIL = "use_ichkil"
+
+              private fun sp(ctx: Context) = ctx.getSharedPreferences(NAME, Context.MODE_PRIVATE)
+
+              fun getAccent(ctx: Context): String = sp(ctx).getString(KEY_ACCENT, "us") ?: "us"
+              fun setAccent(ctx: Context, v: String) = sp(ctx).edit().putString(KEY_ACCENT, v).apply()
+
+              fun getVoice(ctx: Context): String = sp(ctx).getString(KEY_VOICE, "nabanita") ?: "nabanita"
+              fun setVoice(ctx: Context, v: String) = sp(ctx).edit().putString(KEY_VOICE, v).apply()
+
+              fun getSpeed(ctx: Context): Float = sp(ctx).getFloat(KEY_SPEED, 1.0f)
+              fun setSpeed(ctx: Context, v: Float) = sp(ctx).edit().putFloat(KEY_SPEED, v).apply()
+
+              fun getNoiseScale(ctx: Context): Float = sp(ctx).getFloat(KEY_NOISE, 0.55f)
+              fun setNoiseScale(ctx: Context, v: Float) = sp(ctx).edit().putFloat(KEY_NOISE, v).apply()
+
+              fun getNoiseW(ctx: Context): Float = sp(ctx).getFloat(KEY_NOISE_W, 0.65f)
+              fun setNoiseW(ctx: Context, v: Float) = sp(ctx).edit().putFloat(KEY_NOISE_W, v).apply()
+
+              fun getUseIchkil(ctx: Context): Boolean = sp(ctx).getBoolean(KEY_ICHKIL, true)
+              fun setUseIchkil(ctx: Context, v: Boolean) = sp(ctx).edit().putBoolean(KEY_ICHKIL, v).apply()
+          }
+          EOF
+
+          cat <<'EOF' > app/src/main/java/com/offline/noortts/AssetHelper.kt
+          package com.offline.noortts
+
+          import android.content.Context
+          import java.io.File
+          import java.io.FileOutputStream
+
+          object AssetHelper {
+              fun copyModelIfNeeded(ctx: Context, fileName: String): File {
+                  val outDir = File(ctx.filesDir, "models")
+                  if (!outDir.exists()) outDir.mkdirs()
+                  val outFile = File(outDir, fileName)
+                  val assetPath = "models/$fileName"
+                  val assetLen = try {
+                      ctx.assets.openFd(assetPath).use { it.length }
+                  } catch (_: Exception) {
+                      -1L
+                  }
+                  if (outFile.exists() && outFile.length() > 100L && (assetLen <= 0L || outFile.length() == assetLen)) {
+                      return outFile
+                  }
+                  ctx.assets.open(assetPath).use { input ->
+                      FileOutputStream(outFile).use { output ->
+                          input.copyTo(output, bufferSize = 64 * 1024)
+                      }
+                  }
+                  return outFile
+              }
+
+              fun readAssetText(ctx: Context, fileName: String): String {
+                  return ctx.assets.open("models/$fileName").bufferedReader(Charsets.UTF_8).use { it.readText() }
+              }
+          }
+          EOF
+
+          cat <<'EOF' > app/src/main/java/com/offline/noortts/ArabicTashkeel.kt
+          package com.offline.noortts
+
+          import ai.onnxruntime.OnnxTensor
+          import ai.onnxruntime.OrtEnvironment
+          import ai.onnxruntime.OrtSession
+          import android.content.Context
+          import org.json.JSONObject
+          import java.nio.LongBuffer
+          import java.text.Normalizer
+
+          object ArabicTashkeel {
+              private val TAG_MARKS = arrayOf(
+                  "",           // 0 non-letter
+                  "",           // 1 no diacritic
+                  "\u064E",     // 2 fatha
+                  "\u064F",     // 3 damma
+                  "\u0650",     // 4 kasra
+                  "\u0652",     // 5 sukun
+                  "\u0651",     // 6 shadda
+                  "\u0651\u064E", // 7 shadda + fatha
+                  "\u0651\u064F", // 8 shadda + damma
+                  "\u0651\u0650", // 9 shadda + kasra
+                  "\u064B",     // 10 tanwin fath
+                  "\u064C",     // 11 tanwin damm
+                  "\u064D",     // 12 tanwin kasr
+                  "\u0651\u064B", // 13 shadda + tanwin fath
+                  "\u0651\u064C", // 14 shadda + tanwin damm
+                  "\u0651\u064D"  // 15 shadda + tanwin kasr
+              )
+
+              private val ZERO_WIDTH_RE = Regex("[\\u200B-\\u200F\\u202A-\\u202E\\uFEFF]")
+              private val WS_RE = Regex("\\s+")
+              private val STRIP_DIAC_RE = Regex("[\\u064B-\\u065F\\u0670\\u0640]")
+
+              @Volatile private var session: OrtSession? = null
+              private var sym2id: Map<String, Long> = emptyMap()
+              private var unkId: Long = 1L
+              private var maxSeqLen: Int = 1024
+
+              @Synchronized
+              fun init(ctx: Context, env: OrtEnvironment) {
+                  if (session != null) return
+                  val cfg = JSONObject(AssetHelper.readAssetText(ctx, "ichkil_config.json"))
+                  maxSeqLen = cfg.optInt("max_seq_len", 1024)
+                  val symObj = cfg.getJSONObject("sym2id")
+                  val map = HashMap<String, Long>(symObj.length())
+                  val keys = symObj.keys()
+                  while (keys.hasNext()) {
+                      val k = keys.next()
+                      map[k] = symObj.getLong(k)
+                  }
+                  sym2id = map
+                  unkId = map["<unk>"] ?: 1L
+                  val modelFile = AssetHelper.copyModelIfNeeded(ctx, "ichkil.onnx")
+                  val opts = OrtSession.SessionOptions()
+                  opts.setIntraOpNumThreads(Runtime.getRuntime().availableProcessors().coerceIn(2, 4))
+                  opts.setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
+                  session = env.createSession(modelFile.absolutePath, opts)
+              }
+
+              private fun isArabicLetter(ch: Char): Boolean {
+                  val c = ch.code
+                  return (c in 0x0621..0x063A) || (c in 0x0641..0x064A)
+              }
+
+              fun hasExistingTashkeel(text: String): Boolean {
+                  var letters = 0
+                  var marks = 0
+                  for (ch in text) {
+                      if (isArabicLetter(ch)) letters++
+                      else if (ch.code in 0x064B..0x065F || ch.code == 0x0670) marks++
+                  }
+                  return letters > 0 && marks >= (letters * 0.25f)
+              }
+
+              private fun normalize(text: String): String {
+                  var s = Normalizer.normalize(text, Normalizer.Form.NFC)
+                  s = s.replace('\u0671', '\u0627')
+                      .replace('\u06CC', '\u064A')
+                      .replace('\u06A9', '\u0643')
+                      .replace('\u06C1', '\u0647')
+                  s = ZERO_WIDTH_RE.replace(s, "")
+                  s = WS_RE.replace(s, " ").trim()
+                  return STRIP_DIAC_RE.replace(s, "")
+              }
+
+              fun diacritize(text: String): String {
+                  val s = session ?: return text
+                  if (hasExistingTashkeel(text)) return text
+                  val clean = normalize(text)
+                  if (clean.isEmpty()) return text
+                  val chunkLimit = (maxSeqLen - 16).coerceAtLeast(128)
+                  if (clean.length <= chunkLimit) return runChunk(s, clean)
+                  val sb = StringBuilder()
+                  var idx = 0
+                  while (idx < clean.length) {
+                      var end = (idx + chunkLimit).coerceAtMost(clean.length)
+                      if (end < clean.length) {
+                          val sp = clean.lastIndexOf(' ', end)
+                          if (sp > idx + 32) end = sp
+                      }
+                      if (sb.isNotEmpty()) sb.append(' ')
+                      sb.append(runChunk(s, clean.substring(idx, end).trim()))
+                      idx = end
+                  }
+                  return sb.toString()
+              }
+
+              private fun runChunk(sess: OrtSession, clean: String): String {
+                  val len = clean.length
+                  val ids = LongArray(len) { i -> sym2id[clean[i].toString()] ?: unkId }
+                  val env = OrtEnvironment.getEnvironment()
+                  OnnxTensor.createTensor(env, LongBuffer.wrap(ids), longArrayOf(1L, len.toLong())).use { tensor ->
+                      sess.run(mapOf("input_ids" to tensor)).use { result ->
+                          @Suppress("UNCHECKED_CAST")
+                          val logits = (result[0].value as Array<Array<FloatArray>>)[0]
+                          val sb = StringBuilder(len * 2)
+                          for (i in 0 until len) {
+                              val ch = clean[i]
+                              sb.append(ch)
+                              if (isArabicLetter(ch) && i < logits.size) {
+                                  val row = logits[i]
+                                  var bestIdx = 0
+                                  var bestVal = Float.NEGATIVE_INFINITY
+                                  for (t in row.indices) {
+                                      if (row[t] > bestVal) {
+                                          bestVal = row[t]
+                                          bestIdx = t
+                                      }
+                                  }
+                                  if (bestIdx in TAG_MARKS.indices) {
+                                      sb.append(TAG_MARKS[bestIdx])
+                                  }
+                              }
+                          }
+                          return sb.toString()
+                      }
+                  }
+              }
+          }
+          EOF
+
+          cat <<'EOF' > app/src/main/java/com/offline/noortts/ArabicG2P.kt
+          package com.offline.noortts
+
+          object ArabicG2P {
+              private const val FATHA = '\u064E'
+              private const val DAMMA = '\u064F'
+              private const val KASRA = '\u0650'
+              private const val FATHATAN = '\u064B'
+              private const val DAMMATAN = '\u064C'
+              private const val KASRATAN = '\u064D'
+              private const val SHADDA = '\u0651'
+              private const val SUKUN = '\u0652'
+              private const val DAGGER = '\u0670'
+
+              private val SUN_LETTERS = setOf('ت','ث','د','ذ','ر','ز','س','ش','ص','ض','ط','ظ','ل','ن')
+
+              private val AR_CONS = mapOf(
+                  'ب' to "b", 'ت' to "ᴛ", 'ث' to "θ", 'ج' to "dʒ", 'ح' to "ħ", 'خ' to "x",
+                  'د' to "ᴅ", 'ذ' to "ð", 'ر' to "r", 'ز' to "z", 'س' to "s", 'ش' to "ʃ",
+                  'ص' to "ṣ", 'ض' to "ḍ", 'ط' to "ṭ", 'ظ' to "ẓ", 'ع' to "ʕ", 'غ' to "ɣ",
+                  'ف' to "f", 'ق' to "q", 'ك' to "k", 'ل' to "l", 'م' to "m", 'ن' to "n",
+                  'ه' to "h", 'و' to "w", 'ي' to "j", 'ة' to "ᴛ",
+                  'ء' to "ʔ", 'أ' to "ʔ", 'إ' to "ʔ", 'ؤ' to "ʔ", 'ئ' to "ʔ", 'آ' to "ʔaː"
+              )
+
+              private val VOWEL_MARKS = mapOf(
+                  FATHA to "a", DAMMA to "u", KASRA to "i",
+                  FATHATAN to "an", DAMMATAN to "un", KASRATAN to "in", DAGGER to "aː"
+              )
+
+              fun wordToIpa(raw: String, prevEndsVowel: Boolean): String {
+                  val clean = raw.trim('.', ',', '!', '?', ';', ':', '\u060C', '\u061B', '\u061F')
+                  if (clean.isEmpty()) return ""
+                  when (clean) {
+                      "بِاللَّهِ", "بِاللّٰهِ" -> return "bilːaːhi"
+                      "لِلَّهِ", "لِلّٰهِ" -> return "lilːaːhi"
+                      "وَاللَّهِ" -> return "walːaːhi"
+                      "فَاللَّهِ" -> return "falːaːhi"
+                      "اللَّهُ", "اللّٰهُ" -> return if (prevEndsVowel) "lːaːhu" else "ʔalːaːhu"
+                      "اللَّهِ", "اللّٰهِ" -> return if (prevEndsVowel) "lːaːhi" else "ʔalːaːhi"
+                      "اللَّهَ", "اللّٰهَ" -> return if (prevEndsVowel) "lːaːha" else "ʔalːaːha"
+                      "اهْدِنَا" -> return "ihᴅinaː"
+                      "إِيَّاكَ" -> return "ʔijːaːka"
+                      "الَّذِي" -> return if (prevEndsVowel) "lːaðiː" else "ʔalːaðiː"
+                      "الرَّحْمَٰنِ", "الرَّحْمٰنِ", "الرَّحْمَنِ" ->
+                          return if (prevEndsVowel) "rːaħmaːni" else "ʔarːaħmaːni"
+                  }
+
+                  var w = clean.replace('ٱ', 'ا').replace("\u0640", "")
+                  var prefix = ""
+                  if (w.startsWith("ال") && w.length >= 3) {
+                      val nxt = w[2]
+                      if (nxt in SUN_LETTERS) {
+                          prefix = if (prevEndsVowel) "" else "a"
+                          w = w.substring(2)
+                          if (w.length < 2 || !w.substring(1, minOf(3, w.length)).contains(SHADDA)) {
+                              w = w[0].toString() + SHADDA + w.substring(1)
+                          }
+                      } else {
+                          prefix = if (prevEndsVowel) "l" else "al"
+                          w = w.substring(2)
+                      }
+                  }
+
+                  val out = ArrayList<String>()
+                  if (prefix.isNotEmpty()) out.add(prefix)
+                  var i = 0
+                  val n = w.length
+                  while (i < n) {
+                      val ch = w[i]
+                      if (ch == 'ا' || ch == 'ى') {
+                          if (i == 0) {
+                              if (!prevEndsVowel) out.add("i")
+                          } else if (out.isNotEmpty() && (out.last() == "a" || out.last() == "an")) {
+                              out[out.size - 1] = if (out.last() == "a") "aː" else "an"
+                          } else if (out.isNotEmpty() && out.last() == "aː") {
+                              // keep single long aː
+                          } else {
+                              out.add("aː")
+                          }
+                          i++
+                          continue
+                      }
+                      val cIpa = AR_CONS[ch]
+                      if (cIpa == null) {
+                          i++
+                          continue
+                      }
+                      var j = i + 1
+                      var hasShadda = false
+                      var hasSukun = false
+                      var vowel = ""
+                      while (j < n && (w[j] == SHADDA || w[j] == SUKUN || w[j] in VOWEL_MARKS)) {
+                          when (val mk = w[j]) {
+                              SHADDA -> hasShadda = true
+                              SUKUN -> hasSukun = true
+                              else -> vowel = VOWEL_MARKS[mk] ?: ""
+                          }
+                          j++
+                      }
+                      if (ch == 'و' && !hasShadda && vowel.isEmpty() && (hasSukun || j == n || w[j] !in VOWEL_MARKS)) {
+                          if (out.isNotEmpty() && out.last() == "u") {
+                              out[out.size - 1] = "uː"
+                              i = j
+                              continue
+                          }
+                      }
+                      if (ch == 'ي' && !hasShadda && vowel.isEmpty() && (hasSukun || j == n || w[j] !in VOWEL_MARKS)) {
+                          if (out.isNotEmpty() && out.last() == "i") {
+                              out[out.size - 1] = "iː"
+                              i = j
+                              continue
+                          }
+                      }
+                      out.add(if (hasShadda) "${cIpa}ː" else cIpa)
+                      if (vowel.isNotEmpty()) out.add(vowel)
+                      i = j
+                  }
+                  return out.joinToString("")
+                      .replace("aːaː", "aː")
+                      .replace("ʔaa", "ʔa")
+                      .replace("ʔii", "ʔi")
+                      .replace("uːan", "uwan")
+                      .replace("iːan", "ijan")
+              }
+          }
+          EOF
+
+          cat <<'EOF' > app/src/main/java/com/offline/noortts/BanglaG2P.kt
+          package com.offline.noortts
+
+          import android.content.Context
+          import org.json.JSONObject
+          import java.text.Normalizer
+
+          object BanglaG2P {
+              val ISLAMIC_PHRASES: List<Pair<String, String>> = listOf(
+                  "বিসমিল্লাহির রাহমানির রাহিম" to "bismi lːaːhi rːaħmaːni rːaħiːmi",
+                  "বিসমিল্লাহির রহমানির রহিম" to "bismi lːaːhi rːaħmaːni rːaħiːmi",
+                  "আউযুবিল্লাহি মিনাশ শাইতানির রাজিম" to "ʔaʕuːðu bilːaːhi mina ʃːajṭaːni rːadʒiːmi",
+                  "আসসালামু আলাইকুম" to "asːalaːmu ʕalajkum",
+                  "আস্সালামু আলাইকুম" to "asːalaːmu ʕalajkum",
+                  "আসসালামুআলাইকুম" to "asːalaːmu ʕalajkum",
+                  "আস্সালামুআলাইকুম" to "asːalaːmu ʕalajkum",
+                  "ওয়ালাইকুমুস সালাম" to "waʕalajkumu sːalaːmu",
+                  "ওয়ালাইকুমুস সালাম" to "waʕalajkumu sːalaːmu",
+                  "ওয়ালাইকুম সালাম" to "waʕalajkumu sːalaːmu",
+                  "লা ইলাহা ইল্লাল্লাহ" to "laː ʔilaːha ʔilːa lːaːhu",
+                  "আল্লাহু আকবার" to "ʔalːaːhu ʔakbar",
+                  "ইন শা আল্লাহ" to "ʔin ʃaːʔa lːaːhu",
+                  "মা শা আল্লাহ" to "maː ʃaːʔa lːaːhu",
+                  "আসসালামু" to "asːalaːmu",
+                  "আস্সালামু" to "asːalaːmu",
+                  "আলাইকুম" to "ʕalajkum",
+                  "বিসমিল্লাহ" to "bismi lːaːhi",
+                  "আলহামদুলিল্লাহ" to "ʔalħamᴅu lilːaːhi",
+                  "সুবহানাল্লাহ" to "subħaːna lːaːhi",
+                  "ইনশাআল্লাহ" to "ʔin ʃaːʔa lːaːhu",
+                  "মাশাআল্লাহ" to "maː ʃaːʔa lːaːhu",
+                  "জাযাকাল্লাহ" to "dʒazaːka lːaːhu",
+                  "আস্তাগফিরুল্লাহ" to "ʔasᴛaɣfiru lːaːha",
+                  "রাহমাতুল্লাহ" to "raħmaᴛu lːaːhi",
+                  "সালাম" to "salaːm",
+                  "ইসলাম" to "ʔislaːm",
+                  "ইসলামি" to "ʔislaːmi",
+                  "ইসলামী" to "ʔislaːmi",
+                  "মুসলিম" to "muslim",
+                  "মসজিদ" to "masdʒiᴅ",
+                  "রাসূল" to "rasuːl",
+                  "রাসুল" to "rasuːl",
+                  "রসুল" to "rasuːl",
+                  "সালাত" to "ṣalaːᴛ",
+                  "সিয়াম" to "ṣijaːm",
+                  "সিয়াম" to "ṣijaːm",
+                  "সদকা" to "ṣaᴅaqa",
+                  "সুন্নত" to "sunnaᴛ",
+                  "সুন্নাহ" to "sunnaᴛ",
+                  "তাসবীহ" to "ᴛasbiːħ",
+                  "তসবি" to "ᴛasbiːħ",
+                  "সফর" to "safar",
+                  "মাসআলা" to "masʔala",
+                  "হাসান" to "hasan",
+                  "হুসাইন" to "husajn",
+                  "হোসেন" to "husajn"
+              ).sortedByDescending { it.first.length }
+
+              private val BN_DIGITS = mapOf(
+                  '০' to "ʃunno", '১' to "ek", '২' to "ᴅui", '৩' to "ᴛin", '৪' to "car",
+                  '৫' to "pac", '৬' to "cʰɔj", '৭' to "ʃaᴛ", '৮' to "aʈ", '৯' to "nɔj"
+              )
+
+              private val BN_VOWELS = mapOf(
+                  'অ' to "ɔ", 'আ' to "a", 'ই' to "i", 'ঈ' to "i", 'উ' to "u", 'ঊ' to "u",
+                  'ঋ' to "ri", 'এ' to "e", 'ঐ' to "oi", 'ও' to "o", 'ঔ' to "ou"
+              )
+
+              private val BN_MATRAS = mapOf(
+                  'া' to "a", 'ি' to "i", 'ী' to "i", 'ু' to "u", 'ূ' to "u",
+                  'ৃ' to "ri", 'ে' to "e", 'ৈ' to "oi", 'ো' to "o", 'ৌ' to "ou"
+              )
+
+              private val BN_CONS = mapOf(
+                  'ক' to "k", 'খ' to "kʰ", 'গ' to "ɡ", 'ঘ' to "ɡʰ", 'ঙ' to "ŋ",
+                  'চ' to "c", 'ছ' to "cʰ", 'জ' to "dʒ", 'ঝ' to "dʒʰ", 'ঞ' to "n",
+                  'ট' to "ʈ", 'ঠ' to "ʈʰ", 'ড' to "ɖ", 'ঢ' to "ɖʰ", 'ণ' to "n",
+                  'ত' to "ᴛ", 'থ' to "ᴛʰ", 'দ' to "ᴅ", 'ধ' to "ᴅʰ", 'ন' to "n",
+                  'প' to "p", 'ফ' to "f", 'ব' to "b", 'ভ' to "bʰ", 'ম' to "m",
+                  'য' to "dʒ", 'র' to "r", 'ল' to "l",
+                  'শ' to "ʃ", 'ষ' to "ʃ", 'স' to "ʃ", 'হ' to "h",
+                  'ড়' to "ɽ", 'ঢ়' to "ɽʰ", 'য়' to "j", 'ৎ' to "ᴛ", 'ং' to "ŋ", 'ঃ' to "h"
+              )
+
+              private val VOWEL_HARM_RE = Regex("ɔ([^aeioæɔu]{1,2}[iu])")
+              private val S_CLUSTER = setOf('ত', 'থ', 'ন', 'র', 'ল', 'স')
+
+              @Volatile private var exceptions: Map<String, String> = emptyMap()
+
+              @Synchronized
+              fun init(ctx: Context) {
+                  if (exceptions.isNotEmpty()) return
+                  val obj = JSONObject(AssetHelper.readAssetText(ctx, "bn_g2p_exceptions.json"))
+                  val map = HashMap<String, String>(obj.length() + ISLAMIC_PHRASES.size)
+                  val keys = obj.keys()
+                  while (keys.hasNext()) {
+                      val k = keys.next()
+                      map[k] = obj.getString(k).replace('g', 'ɡ')
+                  }
+                  for ((k, v) in ISLAMIC_PHRASES) {
+                      if (!k.contains(' ')) map[k] = v
+                  }
+                  exceptions = map
+              }
+
+              fun normalizeBn(text: String): String {
+                  return Normalizer.normalize(text, Normalizer.Form.NFC)
+                      .replace("য়", "য়")
+                      .replace("ড়", "ড়")
+                      .replace("ঢ়", "ঢ়")
+              }
+
+              fun wordToIpa(raw: String): String {
+                  val w = normalizeBn(raw).replace("ঁ", "")
+                  if (w.isEmpty()) return ""
+                  exceptions[w]?.let { return it }
+                  if (w.all { it in BN_DIGITS }) {
+                      return w.mapNotNull { BN_DIGITS[it] }.joinToString(" ")
+                  }
+                  val chars = w.toCharArray()
+                  val out = StringBuilder()
+                  var i = 0
+                  val n = chars.size
+                  while (i < n) {
+                      val ch = chars[i]
+                      val vIpa = BN_VOWELS[ch]
+                      if (vIpa != null) {
+                          out.append(vIpa)
+                          i++
+                          continue
+                      }
+                      val cIpa: String
+                      if (ch == 'ক' && i + 2 < n && chars[i + 1] == '্' && chars[i + 2] == 'ষ') {
+                          cIpa = if (i == 0) "kʰ" else "kkʰ"
+                          i += 3
+                      } else if (ch == 'জ' && i + 2 < n && chars[i + 1] == '্' && chars[i + 2] == 'ঞ') {
+                          cIpa = if (i == 0) "ɡ" else "ɡɡ"
+                          i += 3
+                      } else if (ch in BN_CONS) {
+                          cIpa = if (ch == 'স' && i + 2 < n && chars[i + 1] == '্' && chars[i + 2] in S_CLUSTER) {
+                              "s"
+                          } else {
+                              BN_CONS[ch] ?: ""
+                          }
+                          i++
+                      } else {
+                          i++
+                          continue
+                      }
+
+                      if (i < n && chars[i] == '্') {
+                          if (i + 1 < n && chars[i + 1] == 'য') {
+                              if (i == 1) {
+                                  out.append(cIpa)
+                                  i += 2
+                                  if (i < n && chars[i] == 'া') {
+                                      out.append("æ"); i++
+                                  } else if (i < n && chars[i] in BN_MATRAS) {
+                                      out.append(BN_MATRAS[chars[i]]); i++
+                                  } else {
+                                      out.append("æ")
+                                  }
+                                  continue
+                              } else {
+                                  out.append(cIpa).append(cIpa)
+                                  i += 2
+                              }
+                          } else if (i + 1 < n && (chars[i + 1] == 'ব' || chars[i + 1] == 'ম')) {
+                              if (i > 1) out.append(cIpa).append(cIpa) else out.append(cIpa)
+                              i += 2
+                          } else {
+                              out.append(cIpa)
+                              i++
+                              continue
+                          }
+                      } else {
+                          out.append(cIpa)
+                      }
+
+                      if (i < n && chars[i] in BN_MATRAS) {
+                          out.append(BN_MATRAS[chars[i]])
+                          i++
+                      } else if (ch != 'ৎ' && ch != 'ং' && ch != 'ঃ') {
+                          if (i < n) out.append("ɔ")
+                      }
+                  }
+                  return VOWEL_HARM_RE.replace(out.toString()) { m -> "o${m.groupValues[1]}" }
+              }
+          }
+          EOF
+
+          cat <<'EOF' > app/src/main/java/com/offline/noortts/EnglishG2P.kt
+          package com.offline.noortts
+
+          import android.content.Context
+
+          object EnglishG2P {
+              @Volatile private var usMap: Map<String, String>? = null
+              @Volatile private var ukMap: Map<String, String>? = null
+
+              @Synchronized
+              fun init(ctx: Context) {
+                  if (usMap == null) usMap = loadTsv(ctx, "en_us_ipa.tsv")
+                  if (ukMap == null) ukMap = loadTsv(ctx, "en_gb_ipa.tsv")
+              }
+
+              private fun loadTsv(ctx: Context, fileName: String): Map<String, String> {
+                  val map = HashMap<String, String>(130000)
+                  ctx.assets.open("models/$fileName").bufferedReader(Charsets.UTF_8).useLines { lines ->
+                      for (line in lines) {
+                          val tab = line.indexOf('\t')
+                          if (tab <= 0) continue
+                          val k = line.substring(0, tab).lowercase()
+                          var v = line.substring(tab + 1).trim()
+                          if (k == "today" && v == "tədeɪ") v = "təˈdeɪ"
+                          map[k] = v
+                      }
+                  }
+                  return map
+              }
+
+              fun wordToIpa(raw: String, accent: String): String {
+                  val wl = raw.lowercase().trim('.', ',', '!', '?', ';', ':', '"', '\'', '(', ')', '[', ']')
+                  if (wl.isEmpty()) return ""
+                  val us = usMap ?: emptyMap()
+                  val uk = ukMap ?: emptyMap()
+                  val primary = if (accent == "uk") uk else us
+                  val fallback = if (accent == "uk") us else uk
+
+                  primary[wl]?.let { return it }
+                  fallback[wl]?.let { return it }
+
+                  if (wl.endsWith("'s") && wl.length > 2) {
+                      val stem = wordToIpa(wl.substring(0, wl.length - 2), accent)
+                      if (stem.isNotEmpty()) {
+                          val last = stem.last()
+                          return when {
+                              last in "szʃʒ" -> stem + "ɪz"
+                              last in "ptkfθ" -> stem + "s"
+                              else -> stem + "z"
+                          }
+                      }
+                  }
+                  if (wl.endsWith("s'") && wl.length > 2) {
+                      val stem = wordToIpa(wl.substring(0, wl.length - 1), accent)
+                      if (stem.isNotEmpty()) return stem
+                  }
+                  if (wl.contains('-')) {
+                      return wl.split('-').filter { it.isNotEmpty() }.joinToString(" ") { wordToIpa(it, accent) }
+                  }
+                  return fallbackG2p(wl)
+              }
+
+              private fun fallbackG2p(w: String): String {
+                  val sb = StringBuilder()
+                  var i = 0
+                  while (i < w.length) {
+                      val c = w[i]
+                      val nxt = if (i + 1 < w.length) w[i + 1] else '\u0000'
+                      when {
+                          c == 't' && nxt == 'h' -> { sb.append("θ"); i += 2 }
+                          c == 's' && nxt == 'h' -> { sb.append("ʃ"); i += 2 }
+                          c == 'c' && nxt == 'h' -> { sb.append("tʃ"); i += 2 }
+                          c == 'n' && nxt == 'g' -> { sb.append("ŋ"); i += 2 }
+                          c == 'p' && nxt == 'h' -> { sb.append("f"); i += 2 }
+                          c == 'g' -> { sb.append("ɡ"); i++ }
+                          c == 'c' -> { sb.append(if (nxt in "eiy") "s" else "k"); i++ }
+                          c == 'y' -> { sb.append(if (i == 0) "j" else "i"); i++ }
+                          c == 'a' -> { sb.append("æ"); i++ }
+                          c == 'e' -> { if (i == w.length - 1 && w.length > 2) {} else sb.append("e"); i++ }
+                          c == 'i' -> { sb.append("ɪ"); i++ }
+                          c == 'o' -> { sb.append("ɒ"); i++ }
+                          c == 'u' -> { sb.append("ʌ"); i++ }
+                          c == 'q' -> { sb.append("k"); i++ }
+                          c == 'x' -> { sb.append("ks"); i++ }
+                          c in "bdfhjklmnprstvwz" -> { sb.append(c); i++ }
+                          else -> i++
+                      }
+                  }
+                  return sb.toString()
+              }
+          }
+          EOF
+
+          cat <<'EOF' > app/src/main/java/com/offline/noortts/ScriptRouter.kt
+          package com.offline.noortts
+
+          import android.content.Context
+          import java.text.Normalizer
+
+          object ScriptRouter {
+              private val CHUNK_SPLIT_RE = Regex("(?<=[.!?।\\n])\\s+")
+              private val TOKEN_RE = Regex("[\\u0980-\\u09FF]+|[\\u0600-\\u06FF\\u064B-\\u0670]+|[A-Za-z][A-Za-z'\\-]*|[0-9]+|[.,!?;।—\\u060C\\u061B\\u061F]")
+              private val BN_RE = Regex("^[\\u0980-\\u09FF]+$")
+              private val AR_RE = Regex("^[\\u0600-\\u06FF\\u064B-\\u0670]+$")
+              private val DIGIT_RE = Regex("^[0-9]+$")
+              private val EN_DIGIT_WORDS = mapOf(
+                  '0' to "zero", '1' to "one", '2' to "two", '3' to "three", '4' to "four",
+                  '5' to "five", '6' to "six", '7' to "seven", '8' to "eight", '9' to "nine"
+              )
+
+              fun splitChunks(raw: String): List<String> {
+                  val t = raw.trim()
+                  if (t.isEmpty()) return emptyList()
+                  val firstPass = CHUNK_SPLIT_RE.split(t).map { it.trim() }.filter { it.isNotEmpty() }
+                  val chunks = ArrayList<String>()
+                  for (s in firstPass) {
+                      if (s.length <= 180) {
+                          chunks.add(s)
+                      } else {
+                          val subs = s.split(Regex("(?<=[,;—])\\s+"))
+                          val cur = StringBuilder()
+                          for (sub in subs) {
+                              if (cur.length + sub.length > 180 && cur.isNotEmpty()) {
+                                  chunks.add(cur.toString().trim())
+                                  cur.setLength(0)
+                              }
+                              if (cur.isNotEmpty()) cur.append(' ')
+                              cur.append(sub)
+                          }
+                          if (cur.isNotEmpty()) chunks.add(cur.toString().trim())
+                      }
+                  }
+                  return chunks
+              }
+
+              fun textToIpa(ctx: Context, raw: String): String {
+                  val accent = Prefs.getAccent(ctx)
+                  val useIchkil = Prefs.getUseIchkil(ctx)
+                  var text = Normalizer.normalize(raw, Normalizer.Form.NFC)
+                  text = BanglaG2P.normalizeBn(text)
+
+                  val phraseHits = ArrayList<Pair<String, String>>()
+                  var idx = 0
+                  for ((phrase, ipa) in BanglaG2P.ISLAMIC_PHRASES) {
+                      if (text.contains(phrase)) {
+                          val key = "§PH${idx}§"
+                          text = text.replace(phrase, " $key ")
+                          phraseHits.add(key to ipa)
+                          idx++
+                      }
+                  }
+
+                  val tokRe = Regex("§PH\\d+§|" + TOKEN_RE.pattern)
+                  val matches = tokRe.findAll(text).map { it.value }.toList()
+
+                  val arTokens = ArrayList<String>()
+                  for (m in matches) {
+                      if (AR_RE.matches(m)) arTokens.add(m)
+                  }
+                  val arDiacMap = HashMap<String, String>()
+                  if (arTokens.isNotEmpty()) {
+                      val joined = arTokens.joinToString(" ")
+                      val vocalized = if (useIchkil) ArabicTashkeel.diacritize(joined) else joined
+                      val vList = vocalized.split(Regex("\\s+")).filter { it.isNotEmpty() }
+                      if (vList.size == arTokens.size) {
+                          for (i in arTokens.indices) {
+                              arDiacMap[arTokens[i]] = vList[i]
+                          }
+                      }
+                  }
+
+                  val phraseLookup = phraseHits.toMap()
+                  val out = ArrayList<String>()
+                  var prevArVowel = false
+
+                  for (tok in matches) {
+                      val pHit = phraseLookup[tok]
+                      if (pHit != null) {
+                          out.add(pHit)
+                          prevArVowel = pHit.endsWith("a") || pHit.endsWith("i") || pHit.endsWith("u") || pHit.endsWith("ː")
+                      } else if (tok in setOf(",", ";", "—", "\u060C", "\u061B")) {
+                          out.add(",")
+                          prevArVowel = false
+                      } else if (tok in setOf(".", "!", "?", "।", "\u061F")) {
+                          out.add(".")
+                          prevArVowel = false
+                      } else if (BN_RE.matches(tok)) {
+                          val ipa = BanglaG2P.wordToIpa(tok)
+                          if (ipa.isNotEmpty()) out.add(ipa)
+                          prevArVowel = false
+                      } else if (AR_RE.matches(tok)) {
+                          val voc = arDiacMap[tok] ?: tok
+                          val ipa = ArabicG2P.wordToIpa(voc, prevArVowel)
+                          if (ipa.isNotEmpty()) {
+                              out.add(ipa)
+                              prevArVowel = ipa.endsWith("a") || ipa.endsWith("i") || ipa.endsWith("u") || ipa.endsWith("ː")
+                          }
+                      } else if (DIGIT_RE.matches(tok)) {
+                          val ipa = tok.mapNotNull { EN_DIGIT_WORDS[it] }.joinToString(" ") { EnglishG2P.wordToIpa(it, accent) }
+                          if (ipa.isNotEmpty()) out.add(ipa)
+                          prevArVowel = false
+                      } else {
+                          val ipa = EnglishG2P.wordToIpa(tok, accent)
+                          if (ipa.isNotEmpty()) out.add(ipa)
+                          prevArVowel = false
+                      }
+                  }
+                  return out.joinToString(" ").replace(Regex("\\s+"), " ").trim()
+              }
+          }
+          EOF
+
+          cat <<'EOF' > app/src/main/java/com/offline/noortts/PiperEngine.kt
+          package com.offline.noortts
+
+          import ai.onnxruntime.OnnxTensor
+          import ai.onnxruntime.OrtEnvironment
+          import ai.onnxruntime.OrtSession
+          import android.content.Context
+          import org.json.JSONObject
+          import java.nio.FloatBuffer
+          import java.nio.LongBuffer
+
+          object PiperEngine {
+              const val SAMPLE_RATE = 22050
+
+              @Volatile private var initialized = false
+              private lateinit var env: OrtEnvironment
+              private var session: OrtSession? = null
+              private var pidMap: Map<Char, Long> = emptyMap()
+              private var padId = 0L
+              private var bosId = 1L
+              private var eosId = 2L
+              private var spaceId = 3L
+
+              @Synchronized
+              fun ensureInit(ctx: Context) {
+                  if (initialized) return
+                  env = OrtEnvironment.getEnvironment()
+                  val mapJson = JSONObject(AssetHelper.readAssetText(ctx, "phoneme_id_map.json"))
+                  val m = HashMap<Char, Long>(mapJson.length())
+                  val keys = mapJson.keys()
+                  while (keys.hasNext()) {
+                      val k = keys.next()
+                      if (k.length == 1) {
+                          val arr = mapJson.getJSONArray(k)
+                          if (arr.length() > 0) m[k[0]] = arr.getLong(0)
+                      }
+                  }
+                  pidMap = m
+                  padId = m['_'] ?: 0L
+                  bosId = m['^'] ?: 1L
+                  eosId = m['$'] ?: 2L
+                  spaceId = m[' '] ?: 3L
+
+                  val modelFile = AssetHelper.copyModelIfNeeded(ctx, "nabanita_v2_fp32.onnx")
+                  val opts = OrtSession.SessionOptions()
+                  opts.setIntraOpNumThreads(Runtime.getRuntime().availableProcessors().coerceIn(2, 4))
+                  opts.setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
+                  session = env.createSession(modelFile.absolutePath, opts)
+
+                  BanglaG2P.init(ctx)
+                  EnglishG2P.init(ctx)
+                  ArabicTashkeel.init(ctx, env)
+                  initialized = true
+              }
+
+              private fun ipaToIds(ipa: String): LongArray {
+                  val out = ArrayList<Long>(ipa.length * 2 + 4)
+                  out.add(bosId)
+                  out.add(padId)
+                  for (ch in ipa) {
+                      val id = pidMap[ch]
+                      if (id != null) {
+                          out.add(id)
+                          out.add(padId)
+                      } else if (ch == ' ') {
+                          out.add(spaceId)
+                          out.add(padId)
+                      }
+                  }
+                  out.add(eosId)
+                  return out.toLongArray()
+              }
+
+              private fun extractAudioFloats(value: Any?): FloatArray {
+                  return when (value) {
+                      is FloatArray -> value
+                      is Array<*> -> if (value.isNotEmpty()) extractAudioFloats(value[0]) else FloatArray(0)
+                      else -> FloatArray(0)
+                  }
+              }
+
+              fun synthesizeIpaPcm16(
+                  ctx: Context,
+                  ipa: String,
+                  noiseScale: Float,
+                  lengthScale: Float,
+                  noiseW: Float
+              ): ByteArray {
+                  ensureInit(ctx)
+                  val s = session ?: return ByteArray(0)
+                  if (ipa.isBlank()) return ByteArray(0)
+                  val ids = ipaToIds(ipa)
+                  if (ids.size <= 3) return ByteArray(0)
+
+                  val inTensor = OnnxTensor.createTensor(env, LongBuffer.wrap(ids), longArrayOf(1L, ids.size.toLong()))
+                  val lenTensor = OnnxTensor.createTensor(env, LongBuffer.wrap(longArrayOf(ids.size.toLong())), longArrayOf(1L))
+                  val scTensor = OnnxTensor.createTensor(env, FloatBuffer.wrap(floatArrayOf(noiseScale, lengthScale, noiseW)), longArrayOf(3L))
+
+                  inTensor.use { tIn ->
+                      lenTensor.use { tLen ->
+                          scTensor.use { tSc ->
+                              s.run(mapOf("input" to tIn, "input_lengths" to tLen, "scales" to tSc)).use { res ->
+                                  val samples = extractAudioFloats(res[0].value)
+                                  val pcm = ByteArray(samples.size * 2)
+                                  for (i in samples.indices) {
+                                      val clamped = samples[i].coerceIn(-0.98f, 0.98f)
+                                      val v = (clamped * 32767f).toInt().toShort()
+                                      pcm[i * 2] = (v.toInt() and 0xFF).toByte()
+                                      pcm[i * 2 + 1] = ((v.toInt() ushr 8) and 0xFF).toByte()
+                                  }
+                                  return pcm
+                              }
+                          }
+                      }
+                  }
+              }
+          }
+          EOF
+
+          cat <<'EOF' > app/src/main/java/com/offline/noortts/TtsEngineService.kt
+          package com.offline.noortts
+
+          import android.media.AudioFormat
+          import android.speech.tts.SynthesisCallback
+          import android.speech.tts.SynthesisRequest
+          import android.speech.tts.TextToSpeech
+          import android.speech.tts.TextToSpeechService
+
+          class TtsEngineService : TextToSpeechService() {
+              @Volatile private var stopRequested = false
+
+              override fun onCreate() {
+                  super.onCreate()
+                  Thread {
+                      try { PiperEngine.ensureInit(applicationContext) } catch (_: Exception) {}
+                  }.start()
+              }
+
+              override fun onGetLanguage(): Array<String> = arrayOf("ben", "BGD", "")
+
+              override fun onIsLanguageAvailable(lang: String?, country: String?, variant: String?): Int {
+                  return when (lang?.lowercase()) {
+                      "ben", "bn", "ara", "ar", "eng", "en" -> TextToSpeech.LANG_COUNTRY_AVAILABLE
+                      else -> TextToSpeech.LANG_AVAILABLE
+                  }
+              }
+
+              override fun onLoadLanguage(lang: String?, country: String?, variant: String?): Int {
+                  return onIsLanguageAvailable(lang, country, variant)
+              }
+
+              override fun onStop() {
+                  stopRequested = true
+              }
+
+              override fun onSynthesizeText(request: SynthesisRequest?, callback: SynthesisCallback?) {
+                  if (request == null || callback == null) return
+                  stopRequested = false
+                  val text = request.charSequenceText?.toString()?.trim().orEmpty()
+                  if (text.isEmpty()) {
+                      callback.start(PiperEngine.SAMPLE_RATE, AudioFormat.ENCODING_PCM_16BIT, 1)
+                      callback.done()
+                      return
+                  }
+                  try {
+                      PiperEngine.ensureInit(applicationContext)
+                      callback.start(PiperEngine.SAMPLE_RATE, AudioFormat.ENCODING_PCM_16BIT, 1)
+
+                      val userSpeed = Prefs.getSpeed(applicationContext)
+                      val reqRate = (request.speechRate / 100f).coerceIn(0.5f, 2.5f)
+                      val lengthScale = (1.0f / (userSpeed * reqRate)).coerceIn(0.45f, 2.0f)
+                      val noiseScale = Prefs.getNoiseScale(applicationContext)
+                      val noiseW = Prefs.getNoiseW(applicationContext)
+
+                      val chunks = ScriptRouter.splitChunks(text)
+                      val maxBuf = callback.maxBufferSize.coerceAtLeast(1024)
+
+                      for (chunk in chunks) {
+                          if (stopRequested) break
+                          val ipa = ScriptRouter.textToIpa(applicationContext, chunk)
+                          if (ipa.isBlank()) continue
+                          val pcm = PiperEngine.synthesizeIpaPcm16(
+                              applicationContext, ipa, noiseScale, lengthScale, noiseW
+                          )
+                          var offset = 0
+                          while (offset < pcm.size && !stopRequested) {
+                              val len = minOf(maxBuf, pcm.size - offset)
+                              callback.audioAvailable(pcm, offset, len)
+                              offset += len
+                          }
+                      }
+                      callback.done()
+                  } catch (_: Exception) {
+                      callback.error()
+                  }
+              }
+          }
+          EOF
+
+          cat <<'EOF' > app/src/main/java/com/offline/noortts/CheckVoiceDataActivity.kt
+          package com.offline.noortts
+
+          import android.app.Activity
+          import android.content.Intent
+          import android.os.Bundle
+          import android.speech.tts.TextToSpeech
+
+          class CheckVoiceDataActivity : Activity() {
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  val available = arrayListOf("ben-BGD", "ara-SAU", "eng-USA", "eng-GBR")
+                  val data = Intent().apply {
+                      putStringArrayListExtra(TextToSpeech.Engine.EXTRA_AVAILABLE_VOICES, available)
+                      putStringArrayListExtra(TextToSpeech.Engine.EXTRA_UNAVAILABLE_VOICES, arrayListOf())
+                  }
+                  setResult(TextToSpeech.Engine.CHECK_VOICE_DATA_PASS, data)
+                  finish()
+              }
+          }
+          EOF
+
+          cat <<'EOF' > app/src/main/java/com/offline/noortts/GetSampleTextActivity.kt
+          package com.offline.noortts
+
+          import android.app.Activity
+          import android.content.Intent
+          import android.os.Bundle
+          import android.speech.tts.TextToSpeech
+
+          class GetSampleTextActivity : Activity() {
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  val sample = "আসসালামু আলাইকুম, কঠিন সময় ছিল কিন্তু বরকত থাকবে। بِسْمِ اللَّهِ الرَّحْمَٰنِ الرَّحِيمِ. Good morning, today is peaceful."
+                  val data = Intent().putExtra(TextToSpeech.Engine.EXTRA_SAMPLE_TEXT, sample)
+                  setResult(TextToSpeech.LANG_AVAILABLE, data)
+                  finish()
+              }
+          }
+          EOF
+
+          cat <<'EOF' > app/src/main/java/com/offline/noortts/MainActivity.kt
+          package com.offline.noortts
+
+          import android.content.Intent
+          import android.content.res.ColorStateList
+          import android.graphics.Color
+          import android.graphics.Typeface
+          import android.graphics.drawable.GradientDrawable
+          import android.media.AudioAttributes
+          import android.media.AudioFormat
+          import android.media.AudioTrack
+          import android.os.Bundle
+          import android.text.InputType
+          import android.view.Gravity
+          import android.widget.*
+          import androidx.appcompat.app.AppCompatActivity
+          import kotlinx.coroutines.*
+
+          class MainActivity : AppCompatActivity() {
+              private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
+              @Volatile private var stopPlay = false
+              private var activeTrack: AudioTrack? = null
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  window.statusBarColor = Color.parseColor("#0B1220")
+                  window.navigationBarColor = Color.parseColor("#0B1220")
+
+                  val dp = resources.displayMetrics.density
+                  val pad = (16 * dp).toInt()
+                  val cardPad = (18 * dp).toInt()
+
+                  val frame = FrameLayout(this)
+
+                  val bgImage = ImageView(this).apply {
+                      setImageResource(R.drawable.app_bg)
+                      scaleType = ImageView.ScaleType.CENTER_CROP
+                  }
+                  frame.addView(bgImage, FrameLayout.LayoutParams(
+                      FrameLayout.LayoutParams.MATCH_PARENT,
+                      FrameLayout.LayoutParams.MATCH_PARENT
+                  ))
+
+                  val scrim = android.view.View(this).apply {
+                      setBackgroundColor(Color.parseColor("#A60B1220"))
+                  }
+                  frame.addView(scrim, FrameLayout.LayoutParams(
+                      FrameLayout.LayoutParams.MATCH_PARENT,
+                      FrameLayout.LayoutParams.MATCH_PARENT
+                  ))
+
+                  val scroll = ScrollView(this).apply {
+                      fitsSystemWindows = true
+                  }
+                  val outer = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      setPadding(pad, pad, pad, pad * 2)
+                  }
+                  scroll.addView(outer)
+
+                  val cardBg = GradientDrawable().apply {
+                      shape = GradientDrawable.RECTANGLE
+                      cornerRadius = 20 * dp
+                      setColor(Color.parseColor("#CC111827"))
+                      setStroke((1 * dp).toInt(), Color.parseColor("#44FFFFFF"))
+                  }
+                  val root = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      background = cardBg
+                      setPadding(cardPad, cardPad, cardPad, cardPad)
+                  }
+                  outer.addView(root)
+
+                  val title = TextView(this).apply {
+                      text = "Noor-Trilingual-Text-To-Speech"
+                      textSize = 18.5f
+                      typeface = Typeface.DEFAULT_BOLD
+                      gravity = Gravity.CENTER
+                      setTextColor(Color.WHITE)
+                  }
+                  val subtitle = TextView(this).apply {
+                      text = "বাংলা • সহীহ আরবি • US / UK ইংরেজি (১০০% অফলাইন)"
+                      textSize = 13f
+                      gravity = Gravity.CENTER
+                      setTextColor(Color.parseColor("#BAE6FD"))
+                      setPadding(0, (4 * dp).toInt(), 0, (10 * dp).toInt())
+                  }
+                  val statusTv = TextView(this).apply {
+                      text = "অফলাইন ইঞ্জিন লোড হচ্ছে..."
+                      textSize = 14f
+                      gravity = Gravity.CENTER
+                      setTextColor(Color.parseColor("#FCD34D"))
+                      setPadding(0, 0, 0, (14 * dp).toInt())
+                  }
+                  root.addView(title)
+                  root.addView(subtitle)
+                  root.addView(statusTv)
+
+                  val accentColor = ColorStateList.valueOf(Color.parseColor("#38BDF8"))
+                  val accentLabel = TextView(this).apply {
+                      text = "ইংরেজি অ্যাক্সেন্ট (US / UK):"
+                      setTextColor(Color.parseColor("#E5E7EB"))
+                      textSize = 14f
+                  }
+                  val rg = RadioGroup(this).apply { orientation = RadioGroup.HORIZONTAL }
+                  val rbUs = RadioButton(this).apply {
+                      text = "US (ডিফল্ট)"
+                      id = 101
+                      setTextColor(Color.WHITE)
+                      buttonTintList = accentColor
+                  }
+                  val rbUk = RadioButton(this).apply {
+                      text = "UK (ব্রিটিশ)"
+                      id = 102
+                      setTextColor(Color.WHITE)
+                      buttonTintList = accentColor
+                  }
+                  rg.addView(rbUs)
+                  rg.addView(rbUk)
+                  if (Prefs.getAccent(this) == "uk") rg.check(102) else rg.check(101)
+                  rg.setOnCheckedChangeListener { _, id ->
+                      Prefs.setAccent(this, if (id == 102) "uk" else "us")
+                  }
+                  root.addView(accentLabel)
+                  root.addView(rg)
+
+                  val ichkilSw = Switch(this).apply {
+                      text = "আরবি অটো-তাশকীল (ichkil.onnx)"
+                      isChecked = Prefs.getUseIchkil(this@MainActivity)
+                      setTextColor(Color.WHITE)
+                      setPadding(0, (14 * dp).toInt(), 0, (14 * dp).toInt())
+                      setOnCheckedChangeListener { _, checked -> Prefs.setUseIchkil(this@MainActivity, checked) }
+                  }
+                  root.addView(ichkilSw)
+
+                  val speedTv = TextView(this).apply {
+                      text = "গতি (Speed): %.2fx".format(Prefs.getSpeed(this@MainActivity))
+                      setTextColor(Color.parseColor("#E5E7EB"))
+                  }
+                  val speedBar = SeekBar(this).apply {
+                      max = 100
+                      progressTintList = accentColor
+                      thumbTintList = accentColor
+                      progress = (((Prefs.getSpeed(this@MainActivity) - 0.6f) / 1.0f) * 100).toInt().coerceIn(0, 100)
+                      setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                          override fun onProgressChanged(sb: SeekBar?, p: Int, fromUser: Boolean) {
+                              val sp = 0.6f + (p / 100f) * 1.0f
+                              Prefs.setSpeed(this@MainActivity, sp)
+                              speedTv.text = "গতি (Speed): %.2fx".format(sp)
+                          }
+                          override fun onStartTrackingTouch(sb: SeekBar?) {}
+                          override fun onStopTrackingTouch(sb: SeekBar?) {}
+                      })
+                  }
+                  root.addView(speedTv)
+                  root.addView(speedBar)
+
+                  val noiseTv = TextView(this).apply {
+                      text = "স্বাভাবিকতা (Noise): %.2f".format(Prefs.getNoiseScale(this@MainActivity))
+                      setTextColor(Color.parseColor("#E5E7EB"))
+                      setPadding(0, (12 * dp).toInt(), 0, 0)
+                  }
+                  val noiseBar = SeekBar(this).apply {
+                      max = 70
+                      progressTintList = accentColor
+                      thumbTintList = accentColor
+                      progress = (((Prefs.getNoiseScale(this@MainActivity) - 0.2f) / 0.7f) * 70).toInt().coerceIn(0, 70)
+                      setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                          override fun onProgressChanged(sb: SeekBar?, p: Int, fromUser: Boolean) {
+                              val ns = 0.2f + (p / 70f) * 0.7f
+                              Prefs.setNoiseScale(this@MainActivity, ns)
+                              noiseTv.text = "স্বাভাবিকতা (Noise): %.2f".format(ns)
+                          }
+                          override fun onStartTrackingTouch(sb: SeekBar?) {}
+                          override fun onStopTrackingTouch(sb: SeekBar?) {}
+                      })
+                  }
+                  root.addView(noiseTv)
+                  root.addView(noiseBar)
+
+                  val editBg = GradientDrawable().apply {
+                      shape = GradientDrawable.RECTANGLE
+                      cornerRadius = 12 * dp
+                      setColor(Color.parseColor("#33FFFFFF"))
+                      setStroke((1 * dp).toInt(), Color.parseColor("#55FFFFFF"))
+                  }
+                  val testEt = EditText(this).apply {
+                      inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE
+                      minLines = 3
+                      background = editBg
+                      setTextColor(Color.WHITE)
+                      setHintTextColor(Color.parseColor("#CBD5E1"))
+                      setPadding((12 * dp).toInt(), (10 * dp).toInt(), (12 * dp).toInt(), (10 * dp).toInt())
+                      setText("আসসালামু আলাইকুম, কঠিন সময় ছিল কিন্তু বরকত থাকবে। بِسْمِ اللَّهِ الرَّحْمَٰنِ الرَّحِيمِ. Good morning, today is peaceful. Water and property.")
+                  }
+                  root.addView(TextView(this).apply {
+                      text = "টেস্ট টেক্সট (বাংলা + আরবি + ইংরেজি):"
+                      setTextColor(Color.parseColor("#E5E7EB"))
+                      setPadding(0, (14 * dp).toInt(), 0, (6 * dp).toInt())
+                  })
+                  root.addView(testEt)
+
+                  val btnRow = LinearLayout(this).apply {
+                      orientation = LinearLayout.HORIZONTAL
+                      setPadding(0, (12 * dp).toInt(), 0, (8 * dp).toInt())
+                  }
+                  val playBtn = Button(this).apply {
+                      text = "▶ টেস্ট করুন"
+                      setTextColor(Color.parseColor("#0B1220"))
+                      backgroundTintList = ColorStateList.valueOf(Color.parseColor("#38BDF8"))
+                  }
+                  val stopBtn = Button(this).apply {
+                      text = "■ থামান"
+                      setTextColor(Color.WHITE)
+                      backgroundTintList = ColorStateList.valueOf(Color.parseColor("#EF4444"))
+                  }
+                  btnRow.addView(playBtn, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+                  btnRow.addView(stopBtn, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+                  root.addView(btnRow)
+
+                  val sysBtn = Button(this).apply {
+                      text = "⚙️ Android TTS সেটিংসে সেট করুন (Google TTS বদল)"
+                      setTextColor(Color.WHITE)
+                      backgroundTintList = ColorStateList.valueOf(Color.parseColor("#10B981"))
+                      setOnClickListener {
+                          try {
+                              startActivity(Intent("com.android.settings.TTS_SETTINGS"))
+                          } catch (_: Exception) {
+                              Toast.makeText(this@MainActivity, "Settings -> Text-to-speech output খুলুন", Toast.LENGTH_LONG).show()
+                          }
+                      }
+                  }
+                  root.addView(sysBtn)
+
+                  val ipaTv = TextView(this).apply {
+                      textSize = 11.5f
+                      setTextColor(Color.parseColor("#D1D5DB"))
+                      setPadding(0, (14 * dp).toInt(), 0, 0)
+                  }
+                  root.addView(ipaTv)
+
+                  frame.addView(scroll, FrameLayout.LayoutParams(
+                      FrameLayout.LayoutParams.MATCH_PARENT,
+                      FrameLayout.LayoutParams.MATCH_PARENT
+                  ))
+                  setContentView(frame)
+
+                  scope.launch {
+                      val ok = withContext(Dispatchers.IO) {
+                          try {
+                              PiperEngine.ensureInit(applicationContext)
+                              true
+                          } catch (_: Exception) {
+                              false
+                          }
+                      }
+                      statusTv.text = if (ok) "১০০% অফলাইন ইঞ্জিন প্রস্তুত ✅ (Nabanita v2)" else "ইঞ্জিন লোড ব্যর্থ ❌"
+                      statusTv.setTextColor(Color.parseColor(if (ok) "#34D399" else "#F87171"))
+                  }
+
+                  stopBtn.setOnClickListener {
+                      stopPlay = true
+                      try { activeTrack?.stop() } catch (_: Exception) {}
+                  }
+
+                  playBtn.setOnClickListener {
+                      val text = testEt.text.toString().trim()
+                      if (text.isEmpty()) return@setOnClickListener
+                      stopPlay = true
+                      try { activeTrack?.stop() } catch (_: Exception) {}
+                      stopPlay = false
+                      playBtn.isEnabled = false
+
+                      scope.launch {
+                          val ipaPreview = withContext(Dispatchers.IO) {
+                              PiperEngine.ensureInit(applicationContext)
+                              val chunks = ScriptRouter.splitChunks(text)
+                              val allIpa = ArrayList<String>()
+                              val minBuf = AudioTrack.getMinBufferSize(
+                                  PiperEngine.SAMPLE_RATE,
+                                  AudioFormat.CHANNEL_OUT_MONO,
+                                  AudioFormat.ENCODING_PCM_16BIT
+                              ).coerceAtLeast(8192)
+                              val track = AudioTrack.Builder()
+                                  .setAudioAttributes(
+                                      AudioAttributes.Builder()
+                                          .setUsage(AudioAttributes.USAGE_MEDIA)
+                                          .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                                          .build()
+                                  )
+                                  .setAudioFormat(
+                                      AudioFormat.Builder()
+                                          .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                                          .setSampleRate(PiperEngine.SAMPLE_RATE)
+                                          .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
+                                          .build()
+                                  )
+                                  .setBufferSizeInBytes(minBuf * 2)
+                                  .setTransferMode(AudioTrack.MODE_STREAM)
+                                  .build()
+                              activeTrack = track
+                              track.play()
+                              val ls = (1.0f / Prefs.getSpeed(applicationContext)).coerceIn(0.45f, 2.0f)
+                              val ns = Prefs.getNoiseScale(applicationContext)
+                              val nw = Prefs.getNoiseW(applicationContext)
+                              for (chunk in chunks) {
+                                  if (stopPlay) break
+                                  val ipa = ScriptRouter.textToIpa(applicationContext, chunk)
+                                  allIpa.add(ipa)
+                                  val pcm = PiperEngine.synthesizeIpaPcm16(applicationContext, ipa, ns, ls, nw)
+                                  if (!stopPlay && pcm.isNotEmpty()) {
+                                      track.write(pcm, 0, pcm.size)
+                                  }
+                              }
+                              try {
+                                  track.stop()
+                                  track.release()
+                              } catch (_: Exception) {}
+                              activeTrack = null
+                              allIpa.joinToString("\n")
+                          }
+                          ipaTv.text = "IPA প্রিভিউ:\n$ipaPreview"
+                          playBtn.isEnabled = true
+                      }
+                  }
+              }
+
+              override fun onDestroy() {
+                  stopPlay = true
+                  try { activeTrack?.release() } catch (_: Exception) {}
+                  scope.cancel()
+                  super.onDestroy()
+              }
+          }
+          EOF
+
+      - name: Build Debug APK
+        run: gradle assembleDebug --no-daemon --stacktrace
+
+      - name: Rename APK
+        run: cp app/build/outputs/apk/debug/app-debug.apk Noor-Trilingual-Text-To-Speech-v1.apk
+
+      - name: Upload APK Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Noor-Trilingual-Text-To-Speech-APK
+          path: Noor-Trilingual-Text-To-Speech-v1.apk
+
+      - name: Publish APK to GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release view app-v1 >/dev/null 2>&1 || gh release create app-v1 --title "Noor-Trilingual-Text-To-Speech v1 (Nabanita v2)" --notes "100% Offline Android System TTS — BN + AR (ichkil) + US/UK EN"
+          gh release upload app-v1 Noor-Trilingual-Text-To-Speech-v1.apk --clobber
